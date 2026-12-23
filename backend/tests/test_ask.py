@@ -240,3 +240,85 @@ def test_evidence_must_be_about_the_service_the_question_names(fx):
     answer = ask(fx.conn(), "Why does cartservice charge in USD?", repo=fx.repo)
     assert answer.status == "not_found"
     assert any("not about cartservice" in n for n in answer.notes)
+
+
+def test_a_commit_named_by_hash_is_read_like_git_blame(fx):
+    conn = fx.conn()
+    sha = fx.shas["usd"][:7]
+    a = ask(conn, f"Why was src/checkoutservice/main.go changed in commit {sha}?", repo=fx.repo)
+    assert a.status == "answered"
+    keys = [e.node_key for e in a.evidence]
+    assert f"commit:{fx.shas['usd']}" in keys and "gh:12" in keys and "gh:3" in keys
+    # the commit, then its PR and the issue it closes, before the discussion on them
+    assert keys[0] == f"commit:{fx.shas['usd']}" and set(keys[1:3]) == {"gh:12", "gh:3"}
+    assert all(not k.startswith(("comment:", "review:")) for k in keys[:3])
+    assert any(f"history of commit {sha}" in n for n in a.notes)
+    assert not any(sha in n for n in a.notes if n.startswith("no project history"))
+
+
+def test_a_hash_that_names_no_commit_anchors_nothing(fx):
+    conn = fx.conn()
+    a = ask(conn, "Why was commit 0000000 deadbeef made in the cart?")
+    assert not any(label.startswith("commit") for label in a.anchors)
+
+
+def test_hashes_and_search_terms():
+    from hindsight.core.text import content_terms, fts_term, is_sha
+
+    assert is_sha("53a3d6e") and not is_sha("defaced") and not is_sha("abc12")
+    assert content_terms("Why was it changed in commit 53a3d6e?") == []
+    # porter stems 'rounding' to 'round', which the crude six-letter prefix 'roundi' misses
+    assert fts_term("rounding") == '("rounding"* OR "roundi"*)' and fts_term("cart") == '"cart"*'
+
+
+def test_text_from_bot_accounts_is_not_evidence(tmp_path):
+    from hindsight.brain.ask import _skip_span
+    from hindsight.core.db import connect, upsert_node
+
+    conn = connect(tmp_path / "db.sqlite")
+    bot = upsert_node(conn, "PR", "gh:1", title="bump tar", attrs={"user": "dependabot[bot]"})
+    human = upsert_node(conn, "PR", "gh:2", title="Migrate to TypeScript", attrs={"user": "ana"})
+    assert _skip_span(conn, bot) and not _skip_span(conn, human)
+
+
+def test_a_source_must_say_the_question_s_most_specific_word(tmp_path):
+    """FIXTURE: two commits share the common words of a false-premise question; a third, unrelated
+    one is the only text that mentions its rare word. The answer is "not found"."""
+    from hindsight.core.db import add_span, connect, upsert_node
+
+    conn = connect(tmp_path / "db.sqlite")
+    with conn:
+        texts = [
+            "Cart storage moved to a faster layer for the shop",
+            "Cart storage moved behind an interface",
+            "Bump the MongoDB driver used by an old tools script",
+            "Fix typo in the README",
+        ]
+        for i, text in enumerate(texts):
+            nid = upsert_node(conn, "Commit", f"commit:{i:040d}", title=text, ts=1_600_000_000 + i)
+            add_span(conn, nid, "commit_msg", text, ts=1_600_000_000 + i)
+    false_premise = ask(conn, "Why was cart storage moved to MongoDB?")
+    assert false_premise.status == "not_found"
+    assert any("'mongodb', the question's most specific word" in n for n in false_premise.notes)
+    assert ask(conn, "Why was cart storage moved?").status == "answered"
+
+
+def test_a_typo_is_read_as_the_word_the_history_uses(tmp_path):
+    """FIXTURE: 'fronend' appears nowhere; 'frontend' is common. Short or unlike words stay as typed."""
+    from hindsight.brain.ask import correct_typos
+    from hindsight.core.db import add_span, connect, upsert_node
+
+    conn = connect(tmp_path / "db.sqlite")
+    with conn:
+        for i in range(4):
+            text = f"frontend: add a simple healthz endpoint for probes, step {i}"
+            nid = upsert_node(conn, "Commit", f"commit:{i:040d}", title=text, ts=1_600_000_000 + i)
+            add_span(conn, nid, "commit_msg", text, ts=1_600_000_000 + i)
+    fixed, typos = correct_typos(conn, "Why does fronend have a healthz endpoint?")
+    assert typos == [("fronend", "frontend")] and "frontend" in fixed
+    assert (
+        correct_typos(conn, "Why was Kafka added?")[1] == []
+    )  # unlike any word: kept, not guessed
+    a = ask(conn, "Why does fronend have a healthz endpoint?")
+    assert a.status == "answered" and a.question == "Why does fronend have a healthz endpoint?"
+    assert any("read 'fronend' as 'frontend'" in n for n in a.notes)

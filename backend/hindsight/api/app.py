@@ -15,11 +15,12 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Path,
     Query,
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from hindsight.api import llm_settings, service
@@ -51,6 +52,7 @@ from hindsight.core.schemas import (
     Feature,
     GraphResponse,
     GraphStatus,
+    ImpactItem,
     ImpactReport,
     ImpactRequest,
     Incident,
@@ -95,19 +97,18 @@ if _base.cors_origins:  # e.g. the workspace instance's tour calls the demo's AP
         allow_headers=["Content-Type"],
     )
 
-DEMO_FEATURES: tuple[Feature, ...] = (
-    "ask",
-    "impact",
-    "map",
-    "incidents",
-    "tests",
-    "proof",
-    "risk",
-    "docs",
-    "data",
-)
-# incidents and tests need the demo shop (its logs and browser tests)
-WORKSPACE_FEATURES: tuple[Feature, ...] = ("ask", "impact", "map", "proof", "risk", "docs", "data")
+DEMO_FEATURES: tuple[Feature, ...] = ("ask", "impact", "map", "proof", "risk", "docs", "data")
+# Incidents and Tests (PS 04 / PS 08): no new work, shown on the demo as additional features
+# (SHOW_FROZEN=false hides them). They need the demo shop (its logs and browser tests), so a
+# workspace never shows them.
+FROZEN_FEATURES: tuple[Feature, ...] = ("incidents", "tests")
+WORKSPACE_FEATURES: tuple[Feature, ...] = DEMO_FEATURES
+
+
+def demo_features(settings: Settings) -> list[Feature]:
+    if not settings.show_frozen:
+        return list(DEMO_FEATURES)
+    return [*DEMO_FEATURES, *FROZEN_FEATURES]
 
 
 def get_base_settings() -> Settings:
@@ -171,7 +172,7 @@ def app_config(settings: Cfg, workspace: WorkspaceDep) -> AppConfig:
             mode="demo",
             demo_port=settings.demo_port,
             repo=service.primary_web(settings),
-            features=list(DEMO_FEATURES),
+            features=demo_features(settings),
         )
     return AppConfig(
         mode="workspace",
@@ -262,6 +263,37 @@ def impact(req: ImpactRequest, conn: Conn, graph: Graph) -> ImpactReport:
     return impact_report(conn, files=req.files, commit=req.commit, graph=graph)
 
 
+def _pr_report(
+    number: int, conn: sqlite3.Connection, settings: Settings, graph: GraphReader
+) -> ImpactReport:
+    from hindsight.brain.prcheck import pr_report
+
+    try:
+        return pr_report(conn, settings, number, graph=graph)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=f"PR #{number}: {exc}") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.get("/api/impact/pr/{number}", response_model=ImpactReport)
+def impact_of_pr(
+    number: Annotated[int, Path(ge=1)], conn: Conn, settings: Cfg, graph: Graph
+) -> ImpactReport:
+    """PR check: the impact of a GitHub pull request's changed files (read-only)."""
+    return _pr_report(number, conn, settings, graph)
+
+
+@app.get("/api/impact/pr/{number}/comment", response_class=PlainTextResponse)
+def impact_of_pr_comment(
+    number: Annotated[int, Path(ge=1)], conn: Conn, settings: Cfg, graph: Graph
+) -> str:
+    """The same summary as Markdown, ready to paste as a PR comment (nothing is posted)."""
+    from hindsight.brain.prcheck import markdown
+
+    return markdown(_pr_report(number, conn, settings, graph))
+
+
 @app.get("/api/commits", response_model=list[CommitSummary])
 def commits(
     conn: Conn, limit: Annotated[int, Query(ge=1, le=200)] = 50, include_bots: bool = False
@@ -339,6 +371,14 @@ def upload_doc(
 @app.get("/api/docs", response_model=list[DocInfo])
 def docs(conn: Conn) -> list[DocInfo]:
     return list_docs(conn)
+
+
+@app.get("/api/docs/stale", response_model=list[ImpactItem])
+def stale(conn: Conn) -> list[ImpactItem]:
+    """Docs that may be out of date: what they describe kept changing after their last edit."""
+    from hindsight.brain.stale import stale_docs
+
+    return stale_docs(conn)
 
 
 @app.get("/api/docs/blob/{name}")

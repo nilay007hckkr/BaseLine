@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import sqlite3
@@ -28,7 +29,9 @@ from hindsight.core.schemas import Answer, Claim, EvidenceItem
 from hindsight.core.text import (
     claim_terms,
     content_terms,
+    fts_term,
     idf,
+    is_sha,
     looks_like_instructions,
     sentences,
     snippet,
@@ -66,6 +69,7 @@ class Reached:
 class Graph:
     reached: dict[int, Reached] = field(default_factory=dict)
     blamed: set[int] = field(default_factory=set)  # commits that last touched the asked-about lines
+    named: set[int] = field(default_factory=set)  # commits the question names by hash
 
     def add(self, node: int, hop: int, parent: int | None) -> bool:
         if node in self.reached:
@@ -86,9 +90,34 @@ def label(row: sqlite3.Row) -> str:
 def _df(conn: sqlite3.Connection, term: str) -> int:
     return int(
         conn.execute(
-            "SELECT COUNT(*) FROM spans_fts WHERE spans_fts MATCH ?", (f'"{stem(term)}"*',)
+            "SELECT COUNT(*) FROM spans_fts WHERE spans_fts MATCH ?", (fts_term(term),)
         ).fetchone()[0]
     )
+
+
+TYPO_MIN_LEN = 5  # shorter words are too easy to confuse
+TYPO_MIN_DF = 3  # the corrected word must be common in the history
+TYPO_CUTOFF = 0.85  # near-identical spelling only ("fronend" ~ "frontend")
+
+
+def correct_typos(conn: sqlite3.Connection, question: str) -> tuple[str, list[tuple[str, str]]]:
+    """Replace a question word that no history mentions with the one indexed word it is clearly a
+    misspelling of. Code decides: only words of 5+ letters, a near-identical spelling, a word the
+    history uses at least 3 times. Returns the question to search with and the (typo, word) pairs."""
+    fixes: list[tuple[str, str]] = []
+    for word in content_terms(question):
+        if len(word) < TYPO_MIN_LEN or _df(conn, word) > 0:
+            continue
+        rows = conn.execute(
+            "SELECT term FROM spans_vocab WHERE substr(term, 1, 1) = ? AND length(term)"
+            " BETWEEN ? AND ? AND doc >= ?",
+            (word[0], len(word) - 2, len(word) + 2, TYPO_MIN_DF),
+        ).fetchall()
+        close = difflib.get_close_matches(word, [r[0] for r in rows], n=1, cutoff=TYPO_CUTOFF)
+        if close:
+            fixes.append((word, close[0]))
+            question = re.sub(rf"(?i)\b{re.escape(word)}\b", close[0], question)
+    return question, fixes
 
 
 def _anchors(conn: sqlite3.Connection, question: str, file: str | None) -> list[int]:
@@ -117,7 +146,75 @@ def _anchors(conn: sqlite3.Connection, question: str, file: str | None) -> list[
     for word in re.findall(r"[\w-]+\.\w+", lowered):
         if len(by_base.get(word, [])) == 1:
             ids.append(by_base[word][0])
+    # a commit hash pasted from git blame or a log; only when it names exactly one commit
+    for word in dict.fromkeys(tokens(question)):
+        if not is_sha(word):
+            continue
+        rows = conn.execute(
+            "SELECT id FROM nodes WHERE kind = 'Commit' AND key LIKE ? LIMIT 2",
+            (f"commit:{word}%",),
+        ).fetchall()
+        if len(rows) == 1:
+            ids.append(rows[0][0])
     return list(dict.fromkeys(ids))
+
+
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}(?:\(\))?")
+SYMBOL_LINES = 60
+
+
+def _looks_like_code(word: str) -> bool:
+    """CamelCase, snake_case, digits or written with '()': a name, not an ordinary word."""
+    name = word.removesuffix("()")
+    return (
+        word.endswith("()")
+        or "_" in name
+        or any(c.isdigit() for c in name)
+        or (any(c.isupper() for c in name[1:]) and any(c.islower() for c in name))
+    )
+
+
+def find_symbol(
+    conn: sqlite3.Connection, question: str, repo: Path | None
+) -> tuple[tuple[str, int, int] | None, str]:
+    """A function or class the question names (the code layer, `make codegraph`): its file and
+    line range, up to the next definition in that file (at most 60 lines). Only a name defined in
+    exactly one file is used; code does not guess between several. Returns (found, note)."""
+    for word in dict.fromkeys(_IDENT.findall(question)):
+        if not _looks_like_code(word):
+            continue
+        name = word.removesuffix("()")
+        rows = conn.execute(
+            "SELECT title, attrs FROM nodes WHERE kind = 'Symbol' AND (title = ? OR title = ?)",
+            (name, f"{name}()"),
+        ).fetchall()
+        places = {json.loads(r["attrs"] or "{}").get("path") for r in rows} - {None}
+        if not places:
+            continue
+        if len(places) > 1:
+            return (
+                None,
+                f"{name} is defined in {len(places)} files; give the file to read its lines",
+            )
+        attrs = json.loads(rows[0]["attrs"] or "{}")
+        path, start = attrs["path"], int(attrs.get("line") or 1)
+        later = conn.execute(
+            "SELECT MIN(CAST(json_extract(attrs, '$.line') AS INTEGER)) FROM nodes"
+            " WHERE kind = 'Symbol' AND json_extract(attrs, '$.path') = ?"
+            " AND CAST(json_extract(attrs, '$.line') AS INTEGER) > ?",
+            (path, start),
+        ).fetchone()[0]
+        end = min(start + SYMBOL_LINES - 1, (later - 1) if later else start + SYMBOL_LINES - 1)
+        if repo is not None:
+            try:
+                n_lines = len((repo / path).read_text(errors="replace").splitlines())
+            except OSError:
+                return None, f"{name} is in {path}, which is not in the local clone"
+            if start > n_lines:
+                return None, f"{name} is listed at line {start} of {path}, past the end of the file"
+            end = min(end, n_lines)
+        return (path, start, end), f"{name} is defined in {path} lines {start}-{end}"
+    return None, ""
 
 
 def _subjects(conn: sqlite3.Connection, anchors: list[int]) -> dict[str, list[str]]:
@@ -156,7 +253,11 @@ def _expand(
     file: str | None,
     lines: tuple[int, int] | None,
     graph: GraphReader | None = None,
+    matching: list[int] | None = None,
 ) -> Graph:
+    """From the anchors to the commits behind them, then their PRs, issues and discussion.
+    `matching`: spans that match the question's words; an anchored file's commits among them are
+    followed too, not only its latest 40 (an older change is often the one asked about)."""
     graph = graph or SqliteGraph(conn)
     g = Graph()
     for a in anchors:
@@ -170,11 +271,25 @@ def _expand(
                 g.blamed.add(row[0])
     for a in anchors:
         kind = conn.execute("SELECT kind FROM nodes WHERE id = ?", (a,)).fetchone()[0]
+        if kind == "Commit":
+            # a named commit is read like a blamed one: its PR and issues say why it was made
+            commits.append((a, a))
+            g.named.add(a)
+            continue
         file_ids = [a]
         if kind in ("Service", "Component"):
             file_ids = [src for src, _ in graph.incoming([a], "BELONGS_TO")]
         for cid, fid in graph.recent_commits(file_ids, 40):
             commits.append((cid, a if kind in ("Service", "Component") else fid))
+        if matching and file_ids:
+            # older commits of this file whose message matches the question's words
+            span_marks, file_marks = ",".join("?" * len(matching)), ",".join("?" * len(file_ids))
+            rows = conn.execute(
+                "SELECT DISTINCT s.node_id FROM spans s JOIN edges e ON e.src = s.node_id"
+                f" WHERE s.id IN ({span_marks}) AND e.kind = 'MODIFIES' AND e.dst IN ({file_marks})",
+                [*matching, *file_ids],
+            ).fetchall()
+            commits += [(r[0], a) for r in rows]
         for src, _ in graph.incoming([a], "MENTIONS"):
             g.add(src, 1, a)
     for cid, parent in commits:
@@ -195,8 +310,8 @@ def _expand(
 
 
 def _blame_nodes(g: Graph) -> set[int]:
-    """Blamed commits and what they lead to (PR, issues, discussion), up to two steps on."""
-    found = set(g.blamed)
+    """Blamed or named commits and what they lead to (PR, issues, discussion), two steps on."""
+    found = set(g.blamed) | set(g.named)
     for _ in range(2):
         found |= {n for n, r in g.reached.items() if r.parent in found and r.hop >= 2}
     return found
@@ -247,12 +362,14 @@ def _first_file(conn: sqlite3.Connection, anchors: list[int]) -> str | None:
 
 
 def _skip_span(conn: sqlite3.Connection, node_id: int) -> bool:
-    """Bot-written text and superseded document versions are not used as evidence."""
+    """Bot-written text (bot commits, and PRs or issues opened by a GitHub bot account such as
+    dependabot[bot]) and superseded document versions are not used as evidence."""
     row = conn.execute("SELECT attrs FROM nodes WHERE id = ?", (node_id,)).fetchone()
     if not row:
         return True
     attrs = json.loads(row[0])
-    return bool(attrs.get("is_bot") or attrs.get("superseded"))
+    by_bot = str(attrs.get("user") or "").endswith("[bot]")
+    return bool(attrs.get("is_bot") or attrs.get("superseded") or by_bot)
 
 
 def excerpt(
@@ -480,8 +597,10 @@ def ask(
     dense: Callable[[str], list[int]] | None = None,
     support_check: bool = False,
 ) -> Answer:
-    terms = content_terms(question)
     base = {"question": question, "checker": CHECKER}
+    # a word no history mentions may be a typo of one it often does ("fronend" -> "frontend")
+    question, typos = correct_typos(conn, question)
+    terms = content_terms(question)
     if not terms:
         return Answer(
             status="not_found", mode="none", notes=["the question has no searchable terms"], **base
@@ -489,11 +608,29 @@ def ask(
     n_docs = int(conn.execute("SELECT COUNT(*) FROM spans").fetchone()[0]) or 1
     dfs = {t: _df(conn, t) for t in terms}
     weights = {t: idf(dfs[t], n_docs) for t in terms}
-    notes = [f"no project history mentions '{t}'" for t in terms if dfs[t] == 0]
+    notes = [f"read '{a}' as '{b}' (no project history mentions '{a}')" for a, b in typos]
+    notes += [f"no project history mentions '{t}'" for t in terms if dfs[t] == 0]
+
+    if file is None and line_start is None:
+        # a function or class named in the question: read the history of its lines (git blame)
+        found, why = find_symbol(conn, question, repo)
+        if found is not None:
+            file, line_start, line_end = found
+            notes.append(f"{why}; answered from the history of those lines")
+        elif why:
+            notes.append(why)
 
     anchors = _anchors(conn, question, file)
     lines = (line_start, line_end or line_start) if line_start else None
-    g = _expand(conn, repo, anchors, file, lines, graph)
+    fts_query = " OR ".join(fts_term(t) for t in terms)
+    fts_ranked = [
+        r[0]
+        for r in conn.execute(
+            "SELECT rowid FROM spans_fts WHERE spans_fts MATCH ? ORDER BY bm25(spans_fts) LIMIT 80",
+            (fts_query,),
+        )
+    ]
+    g = _expand(conn, repo, anchors, file, lines, graph, matching=fts_ranked)
 
     graph_ranked: list[int] = []
     if g.reached:
@@ -504,14 +641,6 @@ def ask(
             f"SELECT id, node_id FROM spans WHERE node_id IN ({marks})", list(order)
         ).fetchall()
         graph_ranked = [r["id"] for r in sorted(rows, key=lambda r: order[r["node_id"]])]
-    fts_query = " OR ".join(f'"{stem(t)}"*' for t in terms)
-    fts_ranked = [
-        r[0]
-        for r in conn.execute(
-            "SELECT rowid FROM spans_fts WHERE spans_fts MATCH ? ORDER BY bm25(spans_fts) LIMIT 80",
-            (fts_query,),
-        )
-    ]
 
     dense_ranked: list[int] = []
     if dense is not None:
@@ -555,25 +684,51 @@ def ask(
     # When the question points at specific lines, the history of those lines (git blame →
     # commit → PR → issue) is the record of why they were written, whatever words it uses.
     blamed = _blame_nodes(g)
+    # nearest first; at the same distance the PR and the issue (the record of why) come before
+    # the comments and reviews on them
+    record = {"Commit": 0, "PR": 1, "Issue": 1}
+    kinds = {
+        n: conn.execute("SELECT kind FROM nodes WHERE id = ?", (n,)).fetchone()[0]
+        for n in {s[3] for s in scored if s[3] in blamed}
+    }
     from_blame = sorted(
-        (s for s in scored if s[3] in blamed), key=lambda s: (g.reached[s[3]].hop, -s[1])
+        (s for s in scored if s[3] in blamed),
+        key=lambda s: (g.reached[s[3]].hop, record.get(kinds[s[3]], 2), -s[1]),
     )
     if from_blame:
         rest = [s for s in pack if s[3] not in blamed]
         pack = (from_blame[:6] + rest)[:PACK_SIZE]
-        notes.append(
-            f"answered from the history of {file} lines {lines[0]}-{lines[1]} (git blame)"
-            if lines
-            else "answered from git blame"
-        )
+        if lines:
+            notes.append(
+                f"answered from the history of {file} lines {lines[0]}-{lines[1]} (git blame)"
+            )
+        elif g.named and not g.blamed:
+            shas = ", ".join(
+                conn.execute("SELECT sha FROM commits WHERE id = ?", (c,)).fetchone()[0][:7]
+                for c in sorted(g.named)
+            )
+            notes.append(f"answered from the history of commit {shas}")
+        else:
+            notes.append("answered from git blame")
 
-    if not from_blame and (not pack or pack[0][0] < tau):
+    # The question's rarest word is its most specific claim (often what a false premise assumes:
+    # "moved to MongoDB"). If no source that covers the question says it, the sources are about
+    # something else, however many of the common words they share.
+    decisive = max(enumerate(terms), key=lambda it: (weights[it[1]], it[0]))[1]
+    covering = [s for s in pack if s[0] >= tau]
+    unsaid = bool(covering) and not any(stem(decisive) in stems(s[4]) for s in covering)
+    if not from_blame and (not pack or pack[0][0] < tau or unsaid):
         nearest_src = sorted(scored, key=lambda s: -s[1])[:3]
         nearest = [
             _evidence(conn, s[2], f"N{i + 1}", terms, s[0], g) for i, s in enumerate(nearest_src)
         ]
         best = pack[0][0] if pack else 0.0
-        notes.append(f"best evidence covers {best:.0%} of the question (needs {tau:.0%})")
+        if unsaid and best >= tau:
+            notes.append(
+                f"no source says anything about '{decisive}', the question's most specific word"
+            )
+        else:
+            notes.append(f"best evidence covers {best:.0%} of the question (needs {tau:.0%})")
         return Answer(
             status="not_found",
             mode="none",

@@ -3,6 +3,7 @@ providers' HTTP APIs are replaced by fakes; every payload below is FIXTURE data.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sqlite3
 import threading
@@ -140,7 +141,13 @@ def test_config_and_workspace_endpoints(tmp_path):
     base = _settings(tmp_path)
     demo = _client(base, None)
     config = demo.get("/api/config").json()
-    assert config["mode"] == "demo" and "incidents" in config["features"]
+    # Incidents and Tests (PS 04 / PS 08) are shown on the demo as additional features, after the
+    # PS 06 pages; SHOW_FROZEN=false hides them
+    assert config["mode"] == "demo" and config["features"][:4] == ["ask", "impact", "map", "proof"]
+    assert config["features"][-2:] == ["incidents", "tests"]
+    hidden = _client(dataclasses.replace(base, show_frozen=False), None).get("/api/config").json()
+    assert "incidents" not in hidden["features"] and "tests" not in hidden["features"]
+    demo = _client(base, None)
     assert demo.get("/api/workspace/status").status_code == 404
     assert (
         demo.post("/api/workspace/connect", json={"url": "https://github.com/a/b"}).status_code
